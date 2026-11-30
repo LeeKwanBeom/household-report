@@ -172,6 +172,8 @@ cmd 창**에서 `cmdkey /generic:household/naver-imap /user:<네이버 아이디
 | ④ apply | `$IMP apply --run <회차>` (dry-run) → 사용자 확인 → `… --confirm` | 같은 프로세스에서 ②를 다시 계산해 입력 md5가 scan 때와 같을 때만. 배타 열기 → 백업 복사(md5) → 새 CSV 임시 → 쓰기 전 검사 → `uploads\가계부_<회차>.csv` → 옛 CSV를 `uploads\backup\<회차>\`로 → 분류규칙.csv → 원장 → `runs\log.md` 한 줄 | uploads · rules · log |
 | ⑤ | `/q-household-run` ①부터 | uploads에 CSV 한 파일(새 판). review·배포 승인은 그대로 | — |
 
+- **신한은행 이체(2026-12부터)**: 매달 1일, 직접 출금 고정비만큼(`pipeline.py` `SHINHAN_FIXED_ITEMS` · `EXPECTED_MONTHLY_TRANSFERS`).
+  카드로 내는 고정비는 `분류규칙.csv`·`계좌.toml` `[[platform_fixed]]`·원장 할부 일정의 결제수단을 `생활비`로 둔다(2026-11까지는 `신한은행`).
 - **플랫폼 결제의 고정 금액**: `계좌.toml` `[[platform_fixed]]`(가맹점 이름 일부 · 카드 · 금액 · 분류 값)에 가맹점·카드·청구 금액이 정확히 맞는
   카드 결제(일시불)만 묻지 않고 그 값으로 자동 행을 쓴다(예: 쿠팡 월 회비). 1원이라도 다르면 지금처럼 묻는다. 분류 값이 CSV에 없는 이름이면
   자동 행 없이 묻고 메모 'platform_fixed 이름 확인'. 분류규칙.csv에는 아무것도 안 생긴다.

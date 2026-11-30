@@ -35,7 +35,7 @@ ACCOUNTS_START = {
     # (전 기준: 2026-08-31 마감 잔액 3,412,800원 — 그 기준으로는 2,584,268원이었다)
     "생활비 통장":   {"balance": 2855576, "as_of": "2026-10-28", "desc": "유동 지출 (카드값·경조사·기타)"},
     # 9/1 시점 잔액 29,748원. 여기에 9/2 495,252원을 넣어 525,000원을 맞췄다.
-    "신한은행 통장": {"balance": 29748,   "as_of": "2026-09-01", "desc": "매달 고정비 선입금 (통신비·보험비 등)"},
+    "신한은행 통장": {"balance": 29748,   "as_of": "2026-09-01", "desc": "직접 출금 고정비 (매달 1일 생활비에서 20만원 이체)"},
     "청년미래적금":  {"balance": 1500000, "as_of": "2026-09-03", "desc": "적금 (매달 1일 생활비에서 50만원 이체)"},
     "대여금":       {"balance": 3300000, "as_of": "2026-09-01", "desc": "타인에게 빌려준 돈 (회수 시 감소)"},
     # 이관범 명의 커플통장. 2026-09-01부터 계좌로 관리한다.
@@ -85,7 +85,7 @@ ENDED_FIXED_ITEMS = [
 
 # 사용자 요청으로 제외한 고정 항목 (연간결제성 등)
 # 1년에 한 번 결제라 월평균에 넣으면 그 달만 튄다.
-# (카카오 '톡서랍'은 별개이고 지금도 쓰는 월 990원 항목이다. SHINHAN_FIXED_ITEMS 참고)
+# (카카오 '톡서랍'은 별개이고 지금도 쓰는 월 990원 항목이다. SHINHAN_FIXED_ITEMS_BEFORE 참고)
 MANUALLY_EXCLUDED_FIXED_ITEMS = [
     # 2026-06-25 결제, 42,000원. CSV 세부내용 표기가 '카톡 이모티콘 1년'이며
     # 이 문자열이 그대로 키가 된다(키 = 대분류 / 어플·멤버쉽 / 세부내용).
@@ -133,7 +133,24 @@ TOP_EXPENSE_EXCLUSIONS = [
 
 # 신한은행 통장에서 나가는 고정비 목록 (사용자 제공)
 # (표시명, 예상금액, 매칭키워드) — 키워드 None이면 특수 매칭
+#
+# 2026-12부터(2026-11-30 사용자 지시): 매달 1일 생활비 → 신한은행으로 직접 출금분(합계 195,998원)을 올림한
+# 200,000원만 보낸다. 카드로 내는 고정비(휴대폰·메리츠·구독 등)는 결제수단을 생활비로 적고,
+# 신한은행에 보냈다가 되돌리지 않는다(카드값 채움 없음). 아래 목록은 통장에서 직접 빠지는 것만이다.
+SHINHAN_DIRECT_FROM = "2026-12"   # 이 달부터 SHINHAN_FIXED_ITEMS, 그 전 달은 SHINHAN_FIXED_ITEMS_BEFORE
 SHINHAN_FIXED_ITEMS = [
+    ("보험_흥국",    39022,  ["흥국"]),
+    ("보험_DB",      33560,  ["DB"]),
+    ("실업크레딧",   16640,  ["실업크레딧"]),
+    ("신한이자",     11776,  ["이자"]),
+    ("사장님 곗돈",  10000,  ["사장님"]),
+    ("방학동 곗돈",  50000,  ["방학동"]),
+    ("머리 컷트",    15000,  ["컷트", "머리"]),
+    ("로또",         20000,  ["로또"]),
+]
+
+# 2026-11까지 — 카드로 내는 것도 신한은행 몫으로 적던 때의 목록(그달 화면용)
+SHINHAN_FIXED_ITEMS_BEFORE = [
     ("보험_흥국",    39022,  ["흥국"]),
     ("보험_메리츠",  77090,  ["메리츠"]),  # 2026-04부터 매달 나간 금액 (2026-10-28 사용자 지시)
     ("보험_DB",      33560,  ["DB"]),
@@ -161,6 +178,12 @@ SHINHAN_FIXED_ITEMS = [
     ("로또",         20000,  ["로또"]),
 ]
 
+
+def shinhan_fixed_items(month):
+    """그 달('YYYY-MM') 화면에 쓰는 신한은행 고정비 목록."""
+    return SHINHAN_FIXED_ITEMS if month >= SHINHAN_DIRECT_FROM else SHINHAN_FIXED_ITEMS_BEFORE
+
+
 # 신용카드 전월실적 목표
 CARD_TARGETS = {"현대카드": 400000, "신한카드": 1000000}
 
@@ -184,7 +207,7 @@ TARGET_COMPARISON_START = "auto"
 EXPECTED_MONTHLY_TRANSFERS = {
     "start": "2026-09",
     "items": [
-        ("생활비", "신한은행",     856000),  # SHINHAN_FIXED_ITEMS 합계(855,168원)를 올림한 금액. 2026-11부터 (2026-10-28 사용자 지시 — 휴대폰·클로드·메리츠 금액 조정, 폴드8 할부·AI 구독클럽 추가)
+        ("생활비", "신한은행",     200000),  # SHINHAN_FIXED_ITEMS 합계(195,998원)를 올림한 금액. 2026-12부터 매달 1일 (직접 출금분만 — SKILL.md 이력)
         ("생활비", "청년미래적금", 500000),
         ("생활비", "커플통장",     500000),  # 2026-11부터 (11월 첫 회차 때 사용자 지시 — "이번달부터 50만원 이체")
     ],
@@ -235,8 +258,9 @@ COUPLE_REAL_SPEND = {
 # 그때 다시 확인을 끝내면 새 문구의 키로 바꾼다. 데이터에서 사라진 경고의 키는 남아도 해가 없다.
 CONFIRMED_WARNINGS = {
     "cbd69521cb3e": "완전히 같은 행 31건(5묶음) — 같은 날 여러 판 한 소액 결제(실제 별건)",
-    "df16210e311e": "2026-09 생활비→신한은행 이체 합계(2건) — 그달 실제로 보낸 금액(856,000 기준은 2026-11부터)",
+    "df16210e311e": "2026-09 생활비→신한은행 이체 합계(2건) — 그달 실제로 보낸 금액(200,000 기준은 2026-12부터)",
     "8b3d3f42ad4b": "2026-10 생활비→신한은행 이체 합계(1건) — 같은 사유",
+    "5f344488e416": "2026-11 생활비→신한은행 이체 합계(3건) — 옛 기준 때 월초 잔액을 빼고 나눠 보낸 2건과 미리 보낸 12월분",
     "6ca8dd3c44d6": "2026-09 생활비→커플통장 이체 합계(3건) — 9월분은 8월 말 선이체, 그달 행은 추가 이체와 10월분 선이체(비고 '10월분'). 월 기준 상향은 2026-11부터",
     "f6518284740b": "2026-10 생활비→커플통장 이체 합계(2건) — 10월분은 9월 말 선이체, 그달 행은 추가 이체만. 같은 사유",
     "88f8e01eefc3": "2026-10 신한은행 고정지출 목록에 없는 출금 1건 — 데이트 주차비(변동 지출)",
@@ -867,6 +891,7 @@ def build_bundle(df):
     sh = df[(df["구분"] == "지출") & (df["결제수단"] == ACCOUNT_KEY["신한은행 통장"]) &
             (df["월"] == sh_month)].copy()
     sh["검색"] = sh["대분류"] + " " + sh["소분류"] + " " + sh["세부내용"]
+    sh_items = shinhan_fixed_items(sh_month)
 
     # 한 거래가 여러 항목의 키워드에 걸리면 합계가 부풀려진다. 위에서부터
     # 선착순으로 한 번만 배정하고, 어디에도 안 걸린 건은 따로 보고한다.
@@ -883,14 +908,14 @@ def build_bundle(df):
         return sh["검색"].str.contains("|".join(keywords), na=False)
 
     picked = {}
-    for name, expected, keywords in SHINHAN_FIXED_ITEMS:
+    for name, expected, keywords in sh_items:
         hit = _hit(keywords) & is_fixed
         m = sh[hit & ~claimed]
         if len(m):
             claimed |= hit
             picked[name] = m
 
-    for name, expected, keywords in SHINHAN_FIXED_ITEMS:
+    for name, expected, keywords in sh_items:
         if name in picked:
             continue
         hit = _hit(keywords)
@@ -900,7 +925,7 @@ def build_bundle(df):
             picked[name] = m
 
     shinhan_fixed = []
-    for name, expected, keywords in SHINHAN_FIXED_ITEMS:
+    for name, expected, keywords in sh_items:
         m = picked.get(name)
         shinhan_fixed.append({"항목": name, "예상금액": expected,
                               "출금액": round(m["금액"].sum()) if m is not None else 0,

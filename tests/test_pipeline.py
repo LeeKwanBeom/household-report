@@ -133,6 +133,32 @@ class FixtureSanity(unittest.TestCase):
         self.assertFalse(any(hidden in w for w in screen_warnings_for(b)))
 
 
+class ShinhanFixedByMonth(unittest.TestCase):
+    """2026-12부터 신한은행 목록은 통장에서 직접 빠지는 항목만, 그 전 달은 옛 목록(2026-11-30 사용자 지시)."""
+
+    def test_list_switches_on_the_month(self):
+        self.assertIs(pipeline.shinhan_fixed_items("2026-11"), pipeline.SHINHAN_FIXED_ITEMS_BEFORE)
+        for m in (pipeline.SHINHAN_DIRECT_FROM, "2027-01"):
+            self.assertIs(pipeline.shinhan_fixed_items(m), pipeline.SHINHAN_FIXED_ITEMS)
+        self.assertNotIn("휴대폰 요금", [x[0] for x in pipeline.SHINHAN_FIXED_ITEMS])
+
+    def test_monthly_transfer_covers_the_direct_list(self):
+        sent = next(a for s, d, a in EXPECTED_MONTHLY_TRANSFERS["items"] if d == "신한은행")
+        need = sum(x[1] for x in pipeline.SHINHAN_FIXED_ITEMS)
+        self.assertTrue(need <= sent < need + 10000, (need, sent))
+
+    def test_bundle_uses_the_direct_list_and_flags_card_rows(self):
+        df = add_row(fixture_rows(), 날짜="2026-12-08", 구분="지출", 대분류="사회생활비", 소분류="곗돈",
+                     세부내용="방학동", 금액="50000", 결제수단="신한은행", 고정여부="고정")
+        df = add_row(df, 날짜="2026-12-10", 구분="지출", 대분류="주거생활비", 소분류="통신비",
+                     세부내용="휴대폰 요금", 금액="51234", 결제수단="신한은행", 고정여부="고정", 비고="신한카드")
+        _, b = run_rows(df, today="2026-12-20")
+        self.assertEqual(b["shinhan_month"], "2026-12")
+        self.assertEqual([x["항목"] for x in b["shinhan_fixed"]], [x[0] for x in pipeline.SHINHAN_FIXED_ITEMS])
+        self.assertEqual({x["항목"]: x["출금액"] for x in b["shinhan_fixed"]}["방학동 곗돈"], 50000)
+        self.assertEqual([x["세부내용"] for x in b["shinhan_unmatched"]], ["휴대폰 요금"])
+
+
 class ValidateChecks(unittest.TestCase):
     """validate() 6개 검사가 각각 살아 있는지 + 0건 가드 (결함 9)."""
 
