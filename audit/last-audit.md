@@ -1,3 +1,16 @@
+# 카드대금 재인식 — 구현 기록 (2026-12-16)
+
+공개 저장소다 — 이 절에는 금액·합계·잔고 숫자·가맹점·계좌·카드 식별 값을 적지 않는다(md5·건수·파일:행만).
+설계·기록은 저장소 밖 `D:\household\household_카드대금재인식_기록_2026-12-16.md`("기준선" 절 D1~D4 · 완료 기준 1~8 · 맨 끝 "③ 구현 기록", 로컬).
+
+- 결함: scan이 지난 회차에 원장 `card_payment`(직접 카드대금)로 적힌 출금을 다음 회차부터 카드대금으로 다시 세지 않았다 — `classify_all()` 끝난 거래 루프는 `card_transfer`만 `cardpays`에 다시 넣고, `card_payment`는 `classify_bank()`가 새 거래일 때 한 번만 넣었다. 그래서 그 청구가 `card_checks`에 없어 `cardpay_missing`이 뜨고, 잔액 대조 `is_paid_ym()`이 그 청구의 CSV 카드 행을 미결제로 세어 잔차가 바뀌었다(2026-12-16 운영 회차에서 실측 · 그 회차는 ack로 넘김).
+- D1(`scripts/pc_import.py:982~993`): 끝난 거래 루프에서 원장 상태 `card_payment` 거래도 `cardpays`에 `via "direct_done"`으로 다시 넣는다. 원장 `extra`가 비어 있어 카드는 새 함수 `card_payment_rules()`(`:1065` — `classify_bank()`가 같이 씀 · `:1073` · 동작 같음)로 계좌·패턴을 다시 맞춰 정한다. 카드가 0개·둘 이상이면 넣지 않고 `R.cardpay_unresolved`(`:596`)에 담아 scan 출력(날짜·출처·사유 — 금액 없음 · `:2633`)·보고.md(금액 포함 · `:2573`)에 한 줄 — 막힘은 아님. 원장 스키마·기존 행 변경 0(이주 0).
+- D2(`:1753`): `direct_done`은 `chk["ok"]` 참 — 그 회차에서 대조·`--ack-card`가 끝났고 ack는 저장되지 않으므로 매 회차 막힘이 되지 않게. 대조 숫자·차이는 지금처럼 계산해 보이고, 보고 줄은 '지난 회차 대조 끝'(보고.md `:2568~2571`은 다시 센 결과 대조됨/불일치/대조 불가를 괄호에 · scan 출력 `:2631`). `via "direct"`(이번 회차 새 결제)의 `ok`·문구·`--ack-card` 안내는 그대로 — 합성 시나리오 3판(불일치·일치·2회차 새 결제)의 scan 출력·보고 카드·잔액 절·apply dry-run 출력을 옛/새 코드로 뽑아 비교해 md5 같음.
+- D3: `is_paid_ym()`·`cardpay_missing` 판정·잔액 대조 항·`card_transfer` 경로·답 '카드대금(카드명)'·'카드결제 계좌에 남은 돈'(`via == "transfer"`만 이체 묶음 표시) 코드 변경 0. `direct_done`은 그 항의 이체 표시를 켜지 않는다(1회차 `direct`와 같은 취급 — 시험으로 확인). D4: 기준 차액은 코드로 옮기지 않았다(병합 뒤 첫 운영 scan에서 생활비 `--ack-balance` 1회).
+- 시험(`tests/test_pc_import.py` `CardTests` · 합성 값만): `test_direct_card_payment_recounted_next_round`(`:1149` — 1회차 직접 카드대금 불일치 → `--ack-card` apply → 2회차 scan: `cardpay_missing` 0 · '지난 회차 대조 끝' · 잔차 = 1회차(통과) · ack 없이 apply 종료 0 — 같은 파일 · 뒤 날짜 파일 추가 · 카드값 이체 설정 · 두 달(시작일 뒤 카드 행의 청구) 4판) · `test_new_direct_payment_still_blocks_next_to_done_one`(`:1190` — 이번 회차 새 직접 카드대금 불일치는 지금 문구 그대로 막힘) · `test_direct_done_unresolved_card_reported`(`:1209` — 설정 사본의 패턴을 바꿔 카드 0개·둘 이상 → 넣지 않고 출력·보고 한 줄 · 예외 0 · 잔액 대조로 드러남). 새 3개(하위 판 7)는 옛 코드(origin/main `57ac02b` `scripts/pc_import.py`)에 끼우면 7건 전부 실패 — 두 달 판은 옛 코드에서 `cardpay_missing`으로 떨어짐(결함 재현).
+- 시험 결과: `tests.test_pc_import` 105개 OK(기존 102 + 새 3 · 49.9초). 전체 `discover tests`는 병합 전 부모가 1회.
+- 리허설(실제 환경 · 금융사·메일 0 · apply 0): `--rehearsal init`(빈 놀이터에 CSV·rules 사본 3) → 새 코드 `--rehearsal scan` → 같은 놀이터에 옛 코드(운영 clone 스크립트) `--rehearsal scan`. 새 코드: 지난 회차 직접 카드대금 줄 2(카드 2곳 · '지난 회차 대조 끝') · 카드 막힘 0 · `cardpay_missing` 0 · 생활비 잔차 = 기준선이 예상한 값(막힘 1 = 잔액 대조 — D4의 예정된 동작) · 다른 계좌 잔차 변화 0. 옛 코드: 그 두 줄 없음 · 생활비 잔차는 직전 운영 회차 기준값과 다름(그 회차엔 새 거래였던 직접 카드대금 1건이 이제 원장에 들어가 옛 코드에서도 빠짐 — 기준선 '그대로 두면' 예측과 같음). 두 판의 제안.csv·초안 CSV·거래.json md5 같음 · 출력 차이는 카드대금 줄 2와 생활비 잔액 항 2(미결제 카드 · 다른 결제수단 카드)뿐 — 항별 대조는 로컬 기록. 운영 `uploads/`·`rules/`·`work/` 파일 목록+md5(4,739줄 지문 `d6f1ba97fec2`) · rules 4파일 · 운영 clone(`57ac02b` · 깨끗) · 로컬 스킬 사본 md5 전후 같음.
+
 # 내역 받기 개선 3회차 — 구현 기록 (2026-11-03)
 
 공개 저장소다 — 이 절에는 금액·합계·잔고 숫자·가맹점·계좌·카드·메일 주소를 적지 않는다(md5·건수·파일:행만).
