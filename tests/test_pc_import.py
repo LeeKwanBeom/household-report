@@ -1116,6 +1116,121 @@ class CardTests(Base):
         out, rid = self.ok_scan(w, today=dt.date(2026, 11, 25))
         self.assertIn("cardpay_missing", {i["종류"] for i in w.items(rid)}, out)
 
+    # ---- 지난 회차 직접 카드대금 다시 넣기(카드대금 재인식 D1·D2) — 합성 값만 ----
+    # 현대카드 10월 결제 청구 = 9/3 10,013 + 9/20 5,000 = 15,013. 통장 파일은 결제일(10/12) ±3일을 덮는다.
+    HY_DIRECT = [("09-03", "10:00:00", "가상마트 2호점", 10_013, "일시불", "10000021", "정상"),
+                 ("09-20", "10:00:00", "가상마트 2호점", 5_000, "일시불", "10000022", "정상"),
+                 ("10-05", "10:00:00", "가상마트 2호점", 7_013, "일시불", "10000023", "정상")]
+    LV_DIRECT = [("10-01", "09:00:00", "급여", "가상회사", 0, 3_123_457),
+                 ("10-12", "09:00:00", "현대카드", "현대카드", 16_000, 0),      # 직접 카드대금 — 차이 987
+                 ("10-20", "09:00:00", "체크", "가상가게", 1_013, 0)]
+
+    # 두 달 판: 11/12 직접 카드대금 7,013 = 11월 청구(10/5 — 시작일 뒤 카드 행) · 차이 0
+    LV_NOV = [("11-12", "09:00:00", "현대카드", "현대카드", 7_013, 0),
+              ("11-20", "09:00:00", "체크", "가상가게", 2_017, 0)]
+
+    def direct_round1(self, config=CONFIG, today=TODAY, more=(), period_end="2026.10.27"):
+        """1회차: 직접 카드대금 불일치(차이 987) → scan 막힘 → --ack-card로 apply. (world, 1회차 잔차)"""
+        w = self.world(config=config, rows=BASE_ROWS)
+        w.put("h.csv", hyundai(self.HY_DIRECT, period=("2026.09.01", period_end)))
+        w.put("lv.csv", living(self.LV_DIRECT + list(more)))
+        out, rid = self.ok_scan(w, today=today)
+        self.assertIn("카드대금 현대카드 2026-10: 차이 987 불일치", out)
+        rc, out1 = w.apply(rid, confirm=False, today=today)
+        self.assertEqual(rc, 1, out1)
+        self.assertIn("카드대금 현대카드 2026-10: 차이 987원  [--ack-card 현대카드 <사유>]", out1)
+        rc, out1 = w.apply(rid, "--ack-card", "현대카드", "시험: 일부를 다른 통장에서", *ACK, *NEW_MONTH, today=today)
+        self.assertEqual(rc, 0, out1)
+        n = 1 + sum(1 for r in more if r[3] == "현대카드")
+        self.assertEqual(w.ledger("SELECT state, extra FROM state WHERE state='card_payment'"),
+                         [("card_payment", "{}")] * n)                            # 원장 extra는 빈 채로(이주 0)
+        return w, residual(out)
+
+    def test_direct_card_payment_recounted_next_round(self):
+        """재인식 D1·D2(완료 기준 1·2·4): 1회차에 대조·ack로 끝낸 직접 카드대금이 다음 회차에도 관측된 카드대금 —
+        cardpay_missing 0 · 그 줄은 '지난 회차 대조 끝'(막힘 아님) · 잔차 = 1회차(통과) · ack 없이 apply.
+        같은 파일 그대로 · 뒤 날짜 파일 추가 · 두 달(시작일 뒤 카드 행의 청구 — 옛 코드는 cardpay_missing) 모두.
+        카드값 이체 설정이 있어도 '카드결제 계좌에 남은 돈' 항에 섞이지 않는다."""
+        nov = dt.date(2026, 11, 27)
+        later = living([("10-21", "09:00:00", "급여", "가상회사", 0, 1_017)],
+                       start=1_000_013 + 3_123_457 - 16_000 - 1_013)              # 앞 파일 잔액에 이어서
+        cases = (("같은 파일", CONFIG, None, {}),
+                 ("뒤 파일", CONFIG, later, {}),
+                 ("카드값 이체 설정", CARD_TRANSFER_CFG, None, {}),
+                 ("두 달", CONFIG, None, {"today": nov, "more": self.LV_NOV, "period_end": "2026.11.27"}))
+        for name, config, extra, kw in cases:
+            with self.subTest(name=name):
+                today = kw.get("today", TODAY)
+                w, resid1 = self.direct_round1(config, **kw)
+                if extra is not None:
+                    w.put("lv2.csv", extra, folder="20261027_2")
+                out, rid2 = self.ok_scan(w, today=today)
+                self.assertNotIn("cardpay_missing", [i["종류"] for i in w.items(rid2)], out)
+                self.assertIn("카드대금 현대카드 2026-10: 차이 987 지난 회차 대조 끝(막힘 아님)", out)
+                self.assertIn("잔액 생활비: 통과(기준 차액 그대로)", out)
+                self.assertEqual(residual(out), resid1, out)
+                self.assertNotIn("--ack-card", out)
+                rep = read_report(w, rid2)
+                line = [x for x in rep if x.startswith("- 현대카드 2026-10 결제 2026-10-12:")]
+                self.assertEqual(len(line), 1, rep)
+                self.assertIn("차이 987 · 지난 회차 대조 끝(원장 card_payment — apply 막힘 아님 · 이번에 다시 센 결과 "
+                              "불일치)", line[0])
+                if kw:
+                    self.assertIn("카드대금 현대카드 2026-11: 차이 0 지난 회차 대조 끝(막힘 아님)", out)
+                    self.assertTrue(any(x.startswith("- 현대카드 2026-11 결제 2026-11-12:") and
+                                        x.endswith("이번에 다시 센 결과 대조됨)") for x in rep), rep)
+                if config is CARD_TRANSFER_CFG:
+                    self.assertIn("  - 카드결제 계좌에 남은 돈(−): 0", rep)       # direct_done은 이체 항 밖
+                before = w.csv()
+                rc, out = w.apply(rid2, today=today)                              # ack 없이
+                self.assertEqual(rc, 0, out)
+                if extra is None:
+                    self.assertEqual(w.new_lines(before), [], out)
+
+    def test_new_direct_payment_still_blocks_next_to_done_one(self):
+        """재인식 D2·D3(완료 기준 3): 지난 회차 직접 카드대금은 막지 않아도, 이번 회차에 새로 들어온 직접 카드대금
+        불일치는 지금처럼 막힘(--ack-card 안내 · 같은 문구)."""
+        w, _ = self.direct_round1()
+        nov = dt.date(2026, 11, 27)
+        w.put("h.csv", hyundai(self.HY_DIRECT, period=("2026.09.01", "2026.11.27")))
+        w.put("lv.csv", living(self.LV_DIRECT + [("11-12", "09:00:00", "현대카드", "현대카드", 7_500, 0),
+                                                 ("11-20", "09:00:00", "체크", "가상가게", 2_017, 0)]))
+        out, rid2 = self.ok_scan(w, today=nov)
+        self.assertIn("카드대금 현대카드 2026-10: 차이 987 지난 회차 대조 끝(막힘 아님)", out)
+        self.assertIn("카드대금 현대카드 2026-11: 차이 487 불일치", out)               # 청구 7,013
+        rep = read_report(w, rid2)
+        self.assertIn("- 현대카드 2026-11 결제 2026-11-12: 출금 7,500 · 이용기간 2026-10-01~2026-10-31 합계 7,013 "
+                      "(일시불 7,013 · 취소 0 · 할부 회차 0 · 포인트 0 · 경계 ±3일 0) · 차이 487 · 불일치", rep)
+        rc, out = w.apply(rid2, *NEW_MONTH, confirm=False, today=nov)
+        self.assertEqual(rc, 1, out)
+        self.assertIn("카드대금 현대카드 2026-11: 차이 487원  [--ack-card 현대카드 <사유>]", out)
+        self.assertNotIn("카드대금 현대카드 2026-10:", out.split("apply 막힘")[-1])
+
+    def test_direct_done_unresolved_card_reported(self):
+        """재인식 D1(완료 기준 1): 설정이 바뀌어 원장 card_payment 거래의 카드가 하나로 안 풀리면(0개·둘 이상)
+        대조에 넣지 않고 scan 출력(날짜·출처·사유 — 금액 없음)·보고.md(금액 포함)에 한 줄 — 예외·조용한 누락 없음."""
+        two = CONFIG + "\n[[card_payment]]\naccount = \"생활비\"\ncard = \"신한카드\"\npatterns = ['^현대']\n"
+        for name, config, why in (
+                ("0개", CONFIG.replace("patterns = ['^현대카드$']", "patterns = ['^현대카드결제$']"),
+                 "카드대금 패턴에 맞는 카드가 없다"),
+                ("둘 이상", two, "카드대금 패턴에 맞는 카드가 둘 이상(신한카드/현대카드)")):
+            with self.subTest(name=name):
+                w, _ = self.direct_round1()
+                with open(os.path.join(w.rules, "계좌.toml"), "w", encoding="utf-8") as f:
+                    f.write(config)
+                out, rid2 = self.ok_scan(w)
+                line = [x for x in out.split("\n") if "지난 회차 카드대금 다시 맞춤 실패" in x]
+                self.assertEqual(len(line), 1, out)
+                self.assertTrue(line[0].startswith(f"  [확인] 지난 회차 카드대금 다시 맞춤 실패 2026-10-12 생활비: {why}"),
+                                line)
+                self.assertNotIn("16,000", line[0])                                # 금액은 보고.md에만
+                self.assertNotIn("카드대금 현대카드 2026-10:", out)                  # 대조에 넣지 않음
+                self.assertIn("잔액 생활비: 차액 변화가 설명되지 않는다", out)        # 결제됨으로 안 침 — 잔차로 드러남
+                rep = read_report(w, rid2)
+                self.assertIn(f"- 지난 회차 카드대금 다시 맞춤 실패: 2026-10-12 생활비 출금 16,000 — {why}"
+                              " — 설정이 바뀐 것 같다 · 카드대금 대조·결제됨 판정에 넣지 않음", rep)
+                self.assertNotIn("- 카드대금 출금 없음", rep)
+
     def test_rule_save_refused_for_card_names(self):
         """카드사명·'카드대금'·계좌명이 든 답은 규칙 저장 거부."""
         w = self.world()

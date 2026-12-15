@@ -593,6 +593,7 @@ class Result:
         self.new_rows = []        # (행, 출처 설명)
         self.deletes = set()
         self.card_checks = []
+        self.cardpay_unresolved = []   # 원장 card_payment인데 카드를 하나로 다시 맞추지 못한 거래(대조에 넣지 않음)
         self.gaps = []
         self.balance = []
         self.checks = {}
@@ -978,6 +979,18 @@ class Engine:
                 # 지난 회차에 '카드대금'으로 답한 이체 — 매 회차 관측된 카드대금으로 다시 쓴다(결제됨 판정·잔액 항)
                 ym = tuple(int(x) for x in st["extra"]["pay_month"].split("-"))
                 self.cardpays.append((t, st["extra"]["card"], "transfer", ym))
+            elif st["state"] == "card_payment":
+                # 지난 회차에 직접 카드대금으로 끝난 출금 — 매 회차 관측된 카드대금으로 다시 쓴다(결제됨 판정·
+                # cardpay_missing). 원장 extra가 비어 있어 카드는 classify_bank와 같은 조건으로 다시 맞춘다
+                cards = sorted({c["card"] for c in self.card_payment_rules(t)})
+                if len(cards) == 1:
+                    self.cardpays.append((t, cards[0], "direct_done", None))
+                else:
+                    R.cardpay_unresolved.append({
+                        "date": t.date.isoformat(), "source": t.source, "amount": t.amount, "key": t.key,
+                        "reason": ("카드대금 패턴에 맞는 카드가 없다" if not cards else
+                                   "카드대금 패턴에 맞는 카드가 둘 이상(" + "/".join(cards) + ")")
+                        + " — 설정이 바뀐 것 같다 · 카드대금 대조·결제됨 판정에 넣지 않음"})
         for t in self.vanished:
             st = self.led.state.get(t.key) or {"state": "", "csv_key": ""}
             if st["state"] in ("written", "paired"):
@@ -1049,10 +1062,15 @@ class Engine:
             return
         self.classify_merchant(t, amount, lambda tt, v, a: self.card_row(tt, v, a))
 
+    def card_payment_rules(self, t):
+        """[[card_payment]] 줄 중 이 거래(계좌·패턴)에 맞는 것 — 새 거래 판정(classify_bank)과 지난 회차 다시 넣기가 같이 쓴다."""
+        return [c for c in self.cfg["card_payment"]
+                if c["account"] == t.account and self.match_pats(c["patterns"], t, c["field"])]
+
     def classify_bank(self, t, s):
         cfg = self.cfg
         mp = self.match_pats
-        cps = [c for c in cfg["card_payment"] if c["account"] == t.account and mp(c["patterns"], t, c["field"])]
+        cps = self.card_payment_rules(t)
         ins = [c for c in cfg["internal"] if c["account"] == t.account and mp(c["patterns"], t, c["field"])]
         trs = [c for c in cfg["transfer"] if c["account"] == t.account
                and c["direction"] in ("both", t.direction) and mp(c["patterns"], t, c["field"])]
@@ -1730,8 +1748,9 @@ class Engine:
                    "span": (lo.isoformat(), hi.isoformat()), "spend": spend, "cancel": cancel, "inst": inst,
                    "edge": edge, "points": sum(x.points or 0 for x in rows), "key": t.key, "via": via,
                    "account": t.account}
-            # 카드결제 계좌 경유(C1): 옮긴 금액 ≠ 청구액이 정상이다 — 차이는 잔액 대조 '카드결제 계좌에 남은 돈' 항으로
-            chk["ok"] = True if via == "transfer" else (covered and chk["diff"] == 0)
+            # 카드결제 계좌 경유(C1): 옮긴 금액 ≠ 청구액이 정상이다 — 차이는 잔액 대조 '카드결제 계좌에 남은 돈' 항으로.
+            # 지난 회차 직접 카드대금(direct_done)은 그 회차에서 대조·ack가 끝났다(ack는 저장 안 됨) — 줄만 보이고 막지 않는다
+            chk["ok"] = True if via in ("transfer", "direct_done") else (covered and chk["diff"] == 0)
             R.card_checks.append(chk)
         # 카드 행이 있는 달인데 그 청구의 카드대금이 (청구 계좌 파일이 결제일을 덮는데) 없다
         for card, s in self.card_src.items():
@@ -2546,8 +2565,14 @@ def report_md(engine, run_id, mode):
                  f"{c['inst']:,} · 포인트 {c['points']:,} · 경계 ±3일 {c['edge']:,}) · 차이 {c['diff']:,} · "
                  + ("카드결제 계좌 경유(카드대금 이체 — 차이는 잔액 대조 '카드결제 계좌에 남은 돈')"
                     if c.get("via") == "transfer" else
+                    "지난 회차 대조 끝(원장 card_payment — apply 막힘 아님 · 이번에 다시 센 결과 "
+                    + ('대조됨' if c['covered'] and c['diff'] == 0 else
+                       ('대조 불가(파일 기간 부족)' if not c['covered'] else '불일치')) + ")"
+                    if c.get("via") == "direct_done" else
                     ('대조됨' if c['ok'] else ('대조 불가(파일 기간 부족)' if not c['covered'] else '불일치'))))
-    if not R.card_checks:
+    for u in R.cardpay_unresolved:
+        L.append(f"- 지난 회차 카드대금 다시 맞춤 실패: {u['date']} {u['source']} 출금 {u['amount']:,} — {u['reason']}")
+    if not R.card_checks and not R.cardpay_unresolved:
         L.append("- 카드대금 출금 없음")
     L += ["", "## 잔액 대조(3-0 8)"]
     for b in R.balance:
@@ -2603,7 +2628,10 @@ def print_summary(engine, run_dir, limit=8):
     for c in R.card_checks:
         print(f"  카드대금 {c['card']} {c['pay_month']}: 차이 {c['diff']:,} "
               + ("카드결제 계좌 경유(잔액 대조 항)" if c.get("via") == "transfer" else
+                 "지난 회차 대조 끝(막힘 아님)" if c.get("via") == "direct_done" else
                  ('대조됨' if c['ok'] else ('대조 불가' if not c['covered'] else '불일치'))))
+    for u in R.cardpay_unresolved:
+        print(f"  [확인] 지난 회차 카드대금 다시 맞춤 실패 {u['date']} {u['source']}: {u['reason']}")
     for b in R.balance:
         print(f"  잔액 {b['account']}: {b['status']}" + (f" · 잔차 {b['residual']:,}" if "residual" in b else ""))
     for e in R.answer_errors:
