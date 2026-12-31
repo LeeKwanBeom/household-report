@@ -107,6 +107,8 @@ KINDS = {
     "csv_only": ("내역에 없는 CSV 행(파일 기간 안)", ["현금", "커플통장", "오타", "기타", "보류"], False, False),
     "cardpay_missing": ("카드 행이 있는 달인데 카드대금 출금이 없다", ["확인", "보류"], False, False),
 }
+# scan 화면에서 지난 기록 줄을 붙이는 종류 — 가맹점 분류를 묻는 다섯뿐(이체·입금·취소·할부·CSV 행 질문은 뺀다)
+PAST_KINDS = ("new_merchant", "ask_every", "platform", "raw_diff", "dup_weak")
 
 
 class Stop(Exception):
@@ -876,6 +878,46 @@ class Engine:
 
     def suggestion(self, key):
         return self.hand_suggest.get(key, {})
+
+    # ---- 지난 기록(scan 화면에만 — 제안 값·자동 판정·파일에는 쓰지 않는다) ----
+    def past_records(self, t):
+        """이름(normalize_merchant)·종류(카드/통장)·방향이 같은 지난 원장 거래 → (CSV 레코드 목록 — 최근 먼저, 그 밖 건수).
+        CSV 레코드는 원장이 '씀'·'짝'으로 이은 행의 **지금 값**이다(행 키에 분류·세부내용이 없어 이름을 고쳐도 이어진다).
+        그 밖 = 처리는 했지만 이어진 CSV 행이 없는 것(보류·제외·취소·할부 구매·키가 끊긴 행). 처리한 적 없는 거래
+        (시작일 전)·자기 자신·할부 가상 거래(#)는 세지 않는다. 이름이 가맹점 구실을 못 하면(빈 이름·통장 거래구분과 같음) None."""
+        key = normalize_merchant(t.merchant)
+        if not key or (t.kind == "bank" and key == normalize_merchant(t.status)):
+            return None
+        rows, other = [], 0
+        for k, x in self.led.tx.items():
+            st = self.led.state.get(k)
+            if st is None or k == t.key or "#" in k or (x.kind, x.direction) != (t.kind, t.direction) \
+                    or normalize_merchant(x.merchant) != key:
+                continue
+            rec = self.doc.by_key.get(st["csv_key"]) if st["state"] in ("written", "paired") else None
+            if rec is None:
+                other += 1
+            else:
+                rows.append(rec)
+        return sorted(rows, key=recent, reverse=True), other
+
+    def similar_rows(self, t):
+        """지난 기록이 0건일 때만 쓰는 재료 → (가맹점 낱말이 소분류·세부내용에 든 최근 CSV 행 — 분류가 다른 것끼리 최대 3,
+        키워드가 걸린 신한은행 고정비 표시명 목록). 글자만 비슷한 것이라 화면에도 '비슷한'이라고만 적는다."""
+        words = [w.lower() for w in re.findall(r"[^\W_]{2,}", t.merchant)]
+        rows, seen = [], set()
+        for r in sorted((r for r in self.doc.recs if r.date), key=recent, reverse=True):
+            cls = class_text(r.v)
+            if cls in seen or not any(w in squeeze(r.v[c]) for w in words for c in ("소분류", "세부내용")):
+                continue
+            seen.add(cls)
+            rows.append(r)
+            if len(rows) == 3:
+                break
+        name = squeeze(t.merchant)
+        fixed = [label for label, _, kws in (*pl.SHINHAN_FIXED_ITEMS, *pl.SHINHAN_FIXED_ITEMS_BEFORE)
+                 if any(squeeze(k) in name for k in kws or ())]
+        return rows, list(dict.fromkeys(fixed))
 
     def prime_suggestions(self):
         """같은 날·같은 경로·같은 금액 손 행의 분류를 '제안 칸'에만 쓴다(규칙은 답으로만 생긴다 — 1-3)."""
@@ -2599,32 +2641,139 @@ def report_md(engine, run_id, mode):
     return "\n".join(L) + "\n"
 
 
-def print_summary(engine, run_dir, limit=8):
+def squeeze(s):
+    """글자 비교용: 공백을 빼고 소문자로."""
+    return re.sub(r"\s+", "", str(s)).lower()
+
+
+def recent(rec):
+    """CSV 레코드 최근 순 정렬 키(날짜를 못 읽는 행은 맨 뒤)."""
+    return (rec.date or dt.date.min, rec.no)
+
+
+def class_text(v, cols=("대분류", "소분류", "세부내용")):
+    return "/".join(v[c] for c in cols if v.get(c))
+
+
+def day_text(d, today, raw=""):
+    """화면용 날짜: MM-DD. 300일 넘게 떨어졌으면 다른 해의 같은 날로 읽히지 않게 연도까지."""
+    if d is None:
+        return raw
+    return d.strftime("%m-%d") if abs((today - d).days) <= 300 else d.isoformat()
+
+
+def values_text(v, empty="없음"):
+    """제안 칸·답을 한 줄로: [구분] 분류 · 결제수단 · 고정 · 할부. 구분은 '지출'이 아닐 때만."""
+    gubun = v.get("구분", "")
+    head = (gubun + " " if gubun not in ("", "지출", v.get("대분류")) else "") + (class_text(v) or empty)
+    return " · ".join(x for x in (head, v.get("결제수단"), v.get("고정여부"),
+                                  f"할부 {v['할부 개월']}개월" if v.get("할부 개월") else "") if x)
+
+
+def answer_text(engine, it):
+    """항목의 답(처리 · 분류). 답이 없으면 '보류', 답 칸이 규칙에 어긋나면 '답 오류'(까닭은 아래 [답 오류] 줄)."""
+    a = engine.answered.get(it.id)
+    if not a:
+        return "답 오류" if (engine.answers.get(it.id) or {}).get("처리") else "보류"
+    act = a["처리"]
+    if act in ("추가", "할부", "이체"):
+        return f"{act} " + values_text({**engine.answer_row(it, a),
+                                        "할부 개월": a.get("할부 개월") if act == "할부" else ""}, "(분류 없음)")
+    if act in ("짝", "고친 행"):
+        return f"{act} CSV {engine.answer_rec(a).no}행"
+    return act
+
+
+def past_text(engine, it):
+    """항목 아래 붙는 지난 기록 한 줄(없으면 빈 글자). 화면에만 찍는다 — 보고.md·log.md·stamp.json에는 넣지 않는다."""
+    if it.kind not in PAST_KINDS or it.tx is None or not it.row or it.row["구분"] != "지출":
+        return ""             # '같은 날 같은 금액'은 이체·입금에서도 온다 — 분류를 묻는 지출만
+    got = engine.past_records(it.tx)
+    if got is None:
+        return ""
+    rows, other = got
+
+    def line(r):
+        return f"{day_text(r.date, engine.today, r.v['날짜'])} {class_text(r.v) or '(분류 없음)'}"
+    rest = f" · 그 밖 {other}건(보류·제외·취소·할부 등)" if other else ""
+    if rows:
+        by = defaultdict(int)
+        for r in rows:
+            by[class_text(r.v, ("대분류", "소분류")) or "(분류 없음)"] += 1
+        return (f"지난 {len(rows)}건: " + " · ".join(line(r) for r in rows[:3]) + " ("
+                + " · ".join(f"{k} {n}" for k, n in sorted(by.items(), key=lambda kv: -kv[1])) + ")" + rest)
+    near, fixed = engine.similar_rows(it.tx)
+    return ("지난 기록 없음" + rest + " · 이름이 비슷한 CSV 행: " + (" · ".join(line(r) for r in near) or "없음")
+            + " · 고정비 목록에 비슷한 이름: " + ("·".join(fixed) or "없음"))
+
+
+def print_files(engine):
+    """파일 절: 가장 늦은 받은 날 폴더만 출처별로 풀고 나머지는 상태별 개수 한 줄.
+    '읽음'·'무시(설정)'이 아닌 파일은 어느 폴더든 한 줄씩 — 접다가 문제를 숨기지 않는다."""
     R = engine.R
     print("── 파일 ──")
-    for f in R.files:
-        per = "~".join(f["period"]) if f["period"] else ""
-        tag = "[FAIL] " if f["status"] == "실패" else ""
-        print(f"  {tag}{f['file']} · {f['source'] or '미식별'} · {f['status']} · {f['rows']}행"
-              + (f"(설정으로 뺀 행 {f['excluded']})" if f.get("excluded") else "") + f" {per}"
-              + (f" — {f['reason']}" if f["reason"] else ""))
     if not R.files:
         print(f"  (내역 파일 없음 — {p(engine.P.inbox)}/<받은 날>/에 넣는다)")
+        return
+    last = max((k for k in (folder_key(f["file"]) for f in R.files) if k[0] == 0), default=None)
+    cur = [f for f in R.files if folder_key(f["file"]) == last]
+    old = [f for f in R.files if folder_key(f["file"]) != last]
+
+    def counts(files, skip=()):
+        by = defaultdict(int)
+        for f in files:
+            by[f["status"]] += 1
+        return "".join(f" · {k} {n}" for k, n in by.items() if k not in skip)
+    if cur:
+        read = [f for f in cur if f["status"] == "읽음"]
+        print(f"  이번 폴더 {' · '.join(sorted({f['file'].split('/')[0] for f in cur}))}: {len(read)}개 읽음"
+              + (" (" + " · ".join(f"{f['source']} {f['rows']}행"
+                                   + (f"(설정으로 뺀 행 {f['excluded']})" if f.get("excluded") else "")
+                                   for f in read) + ")" if read else "") + counts(cur, skip=("읽음",)))
+    if old:
+        print(f"  {'앞 폴더 ' if cur else ''}파일 {len(old)}개{counts(old)} — 자세히는 보고.md")
+    for f in R.files:
+        if f["status"] not in ("읽음", "무시(설정)"):
+            print(f"  [FAIL] {f['file']} · {f['source'] or '미식별'} · {f['status']}"
+                  + (f" — {f['reason']}" if f["reason"] else ""))
+
+
+def print_items(engine, applying):
+    """확인 필요 — scan: 종류마다 처리 선택지, 항목마다 제안 값(이어받은 답이 있으면 그 답)과 지난 기록.
+    apply: 번호 순서로 한 줄씩, 답한 처리·분류만."""
+    by = defaultdict(list)
+    for info, ans, it in item_rows(engine):
+        d = it.tx.date if it.tx else (it.rec.date if it.rec else None)
+        amount = f"{info['금액']:,}원" if isinstance(info["금액"], int) else ""
+        head = " ".join(x for x in (f"#{info['번호']}", day_text(d, engine.today, info["날짜"]), amount,
+                                    info["가맹점·적요"] or it.note) if x)
+        if applying:
+            print(f"  {head} · {answer_text(engine, it)}")
+        else:
+            by[it.kind].append((head, info, ans, it))
+    for kind, lst in by.items():
+        print(f"  {KINDS[kind][0]}: {len(lst)}건 (처리: {'·'.join(KINDS[kind][1])})")
+        for head, info, ans, it in lst:
+            if it.id in engine.answered:
+                head += f" · 이어받은 답 {answer_text(engine, it)}"
+            elif it.row and "제안 " not in it.note:
+                head += f" · 제안 {values_text(ans)}"
+            # 사유 메모도 같이 — 이체 질문은 도구의 제안(제외 · 카드대금)이 분류 칸이 아니라 메모에 있다(그때 칸 값은 안 찍는다)
+            print(f"    {head}" + (f" · 후보 CSV {info['후보 CSV 행']}행" if info["후보 CSV 행"] else "")
+                  + (f" — {it.note}" if it.note and info["가맹점·적요"] else ""))
+            past = past_text(engine, it)
+            if past:
+                print(f"       {past}")
+
+
+def print_summary(engine, run_dir, applying=False):
+    R = engine.R
+    print_files(engine)
     print("── 출처별 ──")
     for sid, c in counts_by_source(engine).items():
         print(f"  {sid} [{R.source_status.get(sid)}]: " + " · ".join(f"{k} {v}" for k, v in sorted(c.items())))
     print(f"── 새 행 {len(R.new_rows)} · 지울 행 {len(R.deletes)} · 확인 필요 {len(R.items)}(이어받은 답 {R.inherited}) ──")
-    by = defaultdict(list)
-    for info, ans, it in item_rows(engine):
-        by[it.kind].append((info, ans))
-    for kind, lst in by.items():
-        print(f"  {KINDS[kind][0]}: {len(lst)}건")
-        for info, ans in lst[:limit]:
-            print(f"    #{info['번호']} {info['날짜']} {info['금액']} {info['가맹점·적요']}"
-                  + (f" · 후보 CSV {info['후보 CSV 행']}행" if info["후보 CSV 행"] else "")
-                  + (f" · 답 {ans.get('처리')}" if ans.get("처리") else ""))
-        if len(lst) > limit:
-            print(f"    … {len(lst) - limit}건 더(확인필요.xlsx)")
+    print_items(engine, applying)
     for c in R.card_checks:
         print(f"  카드대금 {c['card']} {c['pay_month']}: 차이 {c['diff']:,} "
               + ("카드결제 계좌 경유(잔액 대조 항)" if c.get("via") == "transfer" else
@@ -2837,7 +2986,7 @@ def cmd_apply(P, args):
         if R.inputs != stamp["inputs"]:
             diff = [k for k in R.inputs if R.inputs.get(k) != stamp["inputs"].get(k)]
             raise Stop(f"scan 뒤 입력이 바뀌었다({diff}) — scan부터 다시(새 회차)")
-        print_summary(eng, run)
+        print_summary(eng, run, applying=True)
         print(f"── 적용할 것: 새 행 {len(R.new_rows)} · 지울 행 {len(R.deletes)} · "
               f"규칙 추가 {len(rule_rows(eng, rid))} · 답 {len(eng.answered)} ──")
         if R.blocked:

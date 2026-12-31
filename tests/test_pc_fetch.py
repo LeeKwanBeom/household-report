@@ -418,6 +418,15 @@ class ConfigTests(unittest.TestCase):
         shb = [s for s in cfg["site"] if s["id"] == "신한은행"][0]
         self.assertEqual(len(shb["excel_checks"]["ids"]), 8)
 
+    def test_example_shinhan_card_file_names(self):
+        """예시의 신한카드 파일 이름 꼴은 옛 이름(날짜 8자리)과 새 이름(PAY_ + 14자리)을 둘 다 받고 다른 이름은 거절한다."""
+        site = [s for s in pf.load_config(EXAMPLE)["site"] if s["id"] == "신한카드"][0]
+        names = {"Shinhancard_20260102.xlsx": True, "Shinhancard_20260102 (1).xlsx": True,
+                 "Shinhancard_PAY_20260102030405.xlsx": True, "Shinhancard_PAY_20260102030405 (2).xlsx": True,
+                 "Shinhancard_PAY_20260102.xlsx": False, "Shinhancard_20260102030405.xlsx": False,
+                 "Shinhancard_USE_20260102030405.xlsx": False, "Shinhancard_20260102.xls": False}
+        self.assertEqual({n: re.fullmatch(site["file_name_re"], n) is not None for n in names}, names)
+
     def test_contradiction_rejected(self):
         """허용 글자 안의 금지 문구·빈 기대 글자·없는 동작 참조·표 밖으로 샌 금지 목록은 실행 전에 막는다."""
         base = read_bytes(EXAMPLE).decode("utf-8")

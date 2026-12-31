@@ -2881,5 +2881,198 @@ class PlatformFixedTests(Base):
         self.assertIn("platform_fixed 이름 확인: 세부내용 '처음보는이름'", it["사유"])
 
 
+# ============================================================
+# scan 화면 — 지난 기록 · 파일 접기(2026-12-31 개선 회차 작업 2 완료 기준 2-1 ~ 2-6) — 합성 값만
+# ============================================================
+# 생활비 통장에 거래구분 칸(적요)을 두고, 신한카드는 승인번호 없는 '키 약함' 출처로 바꾼 설정
+HIST_CONFIG = CONFIG.replace('memo = ["적요", "내용"]\nout = "출금"\n', 'memo = ["적요", "내용"]\ncategory = "적요"\nout = "출금"\n') \
+    .replace('amount = "금액"\napproval = "승인번호"\n', 'amount = "금액"\n') \
+    .replace("pay_day = 15\n", "pay_day = 15\nweak_key = true\n")
+HIST_ROWS = BASE_ROWS + ['2026-09-12,지출,식비,개인,가게나,"4,321",생활비,,현대카드']
+
+
+def _hy(day, name, amount, no):
+    return (day, "12:00:00", name, amount, "일시불", str(10_000_000 + no), "정상")
+
+
+class HistoryTests(Base):
+    HY1 = [_hy("10-02", "가게가", 4_105, 60), _hy("10-03", "가게가", 4_100, 61), _hy("10-04", "가게가", 4_101, 62),
+           _hy("10-05", "가게가", 4_102, 63), _hy("10-06", "가게가", 4_103, 64), _hy("10-07", "가게가", 4_104, 65),
+           _hy("10-08", "홀로가게", 5_101, 66)]
+    LV1 = [("10-05", "09:00:00", "체크", "가게가", 6_101, 0), ("10-06", "09:00:00", "입금", "가상이웃", 0, 6_201),
+           ("10-07", "09:00:00", "체크", "체크", 6_301, 0)]
+    HY2 = HY1 + [_hy("10-22", "가게가", 4_201, 70), _hy("10-22", "가게나 본점", 4_202, 71),
+                 _hy("10-23", "가상마트 3호점", 4_203, 72), _hy("10-23", "가짜페이 결제", 4_204, 73),
+                 _hy("10-24", "흥국 가상창구", 4_205, 74)]
+    LV2 = LV1 + [("10-21", "09:00:00", "체크", "가상이웃", 6_202, 0), ("10-22", "09:00:00", "체크", "체크", 6_302, 0),
+                 ("10-23", "09:00:00", "입금", "어떤이", 0, 6_401), ("10-24", "09:00:00", "이체", "가나다", 6_501, 0),
+                 ("10-25", "09:00:00", "체크", "가게가", 6_102, 0)]
+    SH2 = [("10-23", "새가게", 4_301, "20000071"), ("10-23", "새가게", 4_301, "20000072")]
+
+    def two_rounds(self):
+        """1회차 scan → 답 → apply → CSV 손 수정(이름 하나 · 금액 하나) → 2회차 파일. (w, 1회차 scan 결과)"""
+        w = self.world(rows=HIST_ROWS, config=HIST_CONFIG)
+        w.put("h1.csv", hyundai(self.HY1, period=("2026.10.01", "2026.10.20")), folder="2026-10-20")
+        w.put("l1.csv", living(self.LV1), folder="2026-10-20")
+        rc1, out1, rid1 = w.scan()
+        self.assertIn(rc1, (0, 2), out1)
+        w.answer(rid1, lambda d: d["금액"] in (4_105, 4_100, 4_101, 4_102, 6_101, 6_301), 처리="추가", 규칙="매번", **A_VALS)
+        w.answer(rid1, lambda d: d["금액"] == 4_103, 처리="추가", 규칙="매번", 대분류="식비", 소분류="장보기", 세부내용="마트")
+        w.answer(rid1, lambda d: d["금액"] == 4_104, 처리="제외")
+        w.answer(rid1, lambda d: d["금액"] == 6_201, 처리="추가", 대분류="급여", 소분류="", 세부내용="월급", **{"새 이름": "Y"})
+        rc, out = w.apply(rid1, *ACK)
+        self.assertEqual(rc, 0, out)
+        text = w.csv().decode("utf-8-sig")
+        for old, new in (('2026-10-05,지출,식비,외식,점심,"4,102"', '2026-10-05,지출,식비,외식,저녁 모임,"4,102"'),
+                         ('2026-10-03,지출,식비,외식,점심,"4,100"', '2026-10-03,지출,식비,외식,점심,"4,999"')):
+            self.assertEqual(text.count(old), 1, old)
+            text = text.replace(old, new)
+        with open(w.csv_path(), "wb") as f:
+            f.write(b"\xef\xbb\xbf" + text.encode("utf-8"))
+        w.put("h2.csv", hyundai(self.HY2, period=("2026.10.01", "2026.10.27")), folder="2026-10-27")
+        w.put("l2.csv", living(self.LV2), folder="2026-10-27")
+        w.put("s2.csv", shinhan_card(self.SH2), folder="2026-10-27")
+        return w, (rc1, rid1)
+
+    def under(self, out, amount):
+        """화면에서 그 금액의 항목 줄과 바로 아래 줄."""
+        lines = out.splitlines()
+        hit = [i for i, x in enumerate(lines) if x.startswith("    #") and f" {amount:,}원 " in x]
+        self.assertEqual(len(hit), 1, out)
+        return lines[hit[0]], lines[hit[0] + 1].strip()
+
+    def digests(self, w, rid):
+        """회차 폴더 산출물의 md5(회차 이름은 뺀다). 보고.md는 리포트 기준값(pipeline 상수)에 닿는 잔액 대조 절 앞까지."""
+        import openpyxl
+        run = w.run_dir(rid)
+        runs = pc_import.run_dirs(pc_import.Paths(ROOT, w.home, False))
+        texts = {n: read_bytes(os.path.join(run, n)).decode("utf-8-sig") for n in ("제안.csv", "보고.md", "거래.json")}
+        texts["초안"] = read_bytes(os.path.join(run, f"초안_가계부_{rid}.csv")).decode("utf-8-sig")
+        texts["보고.md"] = texts["보고.md"].split("## 잔액 대조")[0]
+        wb = openpyxl.load_workbook(os.path.join(run, "확인필요.xlsx"))
+        texts["확인필요"] = json.dumps({ws.title: [[str(c) for c in r] for r in ws.iter_rows(values_only=True)]
+                                    for ws in wb}, ensure_ascii=False)
+        for r in runs:
+            texts = {k: v.replace(r, "<회차>") for k, v in texts.items()}
+        return {k: md5(v.encode("utf-8")) for k, v in texts.items()}
+
+    # 화면을 바꾸기 전 코드(af4d1df)로 같은 합성 자료를 돌려 얻은 값. 산출물을 일부러 바꾸는 회차에서만 새로 잰다.
+    GOLDEN = {
+        "1회차": {"제안.csv": "642e23e3e7144235636792b68eba2cbe", "보고.md": "05a135fd5a6f309ad94b0909afbebae1",
+                "거래.json": "dfe7fc60064cd6b22f121e7bf1b2db46", "초안": "01577d3d5fc71e75cdc9f359c833221c",
+                "확인필요": "72c34149f7c1403e89e900de0d694d25", "종료": 2},
+        "2회차": {"제안.csv": "8262ae21697f82ed68418f08a08f5199", "보고.md": "53354aacb2ed812af9c5515720c99ca4",
+                "거래.json": "5086078406f38c12b1c7f7170c8cf5ed", "초안": "b0b5236142f0e810d3bb6d03fb085535",
+                "확인필요": "fa7c7d234fa008c5db9e11ff0fb27199", "종료": 0, "dry-run": 0}}
+
+    def test_files_and_exit_codes_same_as_before(self):
+        """2-1: 화면을 바꿔도 제안.csv · 초안 · 보고.md · 거래.json · 확인필요.xlsx 칸 값 · 종료 코드가 옛 코드와 같다."""
+        w, (rc1, rid1) = self.two_rounds()
+        rc2, out, rid2 = w.scan()
+        rc3, out3 = w.apply(rid2, confirm=False)
+        self.maxDiff = None
+        self.assertEqual({"1회차": self.digests(w, rid1) | {"종료": rc1},
+                          "2회차": self.digests(w, rid2) | {"종료": rc2, "dry-run": rc3}}, self.GOLDEN, out + out3)
+
+    def test_past_line_is_current_csv_value(self):
+        """2-3: 지난 줄 = 원장이 이은 CSV 행의 지금 값(고친 이름 포함) · 종류/방향 안 섞임 · 끊긴 행과 제외는 '그 밖'."""
+        w, _ = self.two_rounds()
+        rc, out, rid = w.scan()
+        head, past = self.under(out, 4_201)
+        self.assertIn("가게가 · 제안 식비/장보기/마트 · 생활비", head)
+        self.assertEqual(past, "지난 4건: 10-06 식비/장보기/마트 · 10-05 식비/외식/저녁 모임 · 10-04 식비/외식/점심 "
+                               "(식비/외식 3 · 식비/장보기 1) · 그 밖 2건(보류·제외·취소·할부 등)")
+        self.assertEqual(self.under(out, 6_102)[1], "지난 1건: 10-05 식비/외식/점심 (식비/외식 1)")   # 통장은 통장끼리
+        self.assertTrue(self.under(out, 6_202)[1].startswith("지난 기록 없음 · 이름이"), out)           # 입금 기록은 안 섞임
+        self.assertTrue(self.under(out, 5_101)[1].startswith("지난 기록 없음 · 이름이"), out)           # 자기 자신(보류)
+        self.assertFalse(self.under(out, 6_302)[1].startswith("지난"), out)                          # 이름 = 거래구분
+
+    def test_no_past_record_and_items_without_tx(self):
+        """2-4: 기록이 없으면 '없음'(비슷한 행·고정비 이름은 '비슷한'으로) · 이체·입금·CSV 행 항목에는 지난 줄 0."""
+        w, _ = self.two_rounds()
+        rc, out, rid = w.scan()
+        self.assertEqual(self.under(out, 4_202)[1], "지난 기록 없음 · 이름이 비슷한 CSV 행: 09-12 식비/개인/가게나"
+                                                    " · 고정비 목록에 비슷한 이름: 없음")
+        self.assertEqual(self.under(out, 4_205)[1], "지난 기록 없음 · 이름이 비슷한 CSV 행: 없음"
+                                                    " · 고정비 목록에 비슷한 이름: 보험_흥국")
+        for amount in (6_401, 6_501, 4_100, 4_999):      # 입금 · 이체 · 사라진 행 · 내역에 없는 CSV 행
+            self.assertFalse(self.under(out, amount)[1].startswith("지난"), out)
+        self.assertEqual(out.count("새가게 · 제안 없음 · 생활비 — 2건"), 2, out)
+
+    def test_first_use_and_missing_card_payment(self):
+        """2-4: 원장이 없는 첫 회차 · 거래도 CSV 행도 없는 항목(cardpay_missing)에서 멈추지 않는다."""
+        w = self.world(rows=BASE_ROWS)
+        w.put("h.csv", hyundai([("10-02", "10:00:00", "가상마트 2호점", 7013, "일시불", "10000023", "정상")]))
+        w.put("lv.csv", living([("10-01", "09:00:00", "급여", "가상회사", 0, 3_123_457),
+                                ("11-20", "09:00:00", "체크", "가상가게", 100, 0)]))
+        rc, out, rid = w.scan(today=dt.date(2026, 11, 25))
+        self.assertRegex(out, r"(?m)^    #\d+ 현대카드 2026-11 결제일 2026-11-12$")
+        self.assertIn("지난 기록 없음 · 이름이", out)
+        rc, out = w.apply(rid, confirm=False, today=dt.date(2026, 11, 25))
+        self.assertRegex(out, r"(?m)^  #\d+ 현대카드 2026-11 결제일 2026-11-12 · 보류$")
+
+    def test_every_item_and_choices_printed(self):
+        """2-5: 항목 수 제한 없음 · 종류 줄에 그 종류의 처리 선택지 · apply 화면은 답한 처리와 분류만."""
+        w = self.world(rows=BASE_ROWS)
+        w.put("h.csv", hyundai([_hy(f"10-{d:02d}", f"가게{d}번", 5_330 + d, d) for d in range(10, 22)]))
+        out, rid = self.ok_scan(w)
+        self.assertEqual([self.under(out, 5_330 + d)[0].split(" · ")[1] for d in range(10, 22)], ["제안 없음"] * 12)
+        self.assertIn("새 가맹점 — 규칙 없음: 12건 (처리: 추가·제외·보류·할부)", out)
+        w.answer(rid, lambda d: d["금액"] == 5_340, 처리="추가", **A_VALS)
+        w.answer(rid, lambda d: d["금액"] == 5_341, 처리="제외")
+        w.answer(rid, lambda d: d["금액"] == 5_342, 처리="추가", 대분류="없는분류")
+        rc, out = w.apply(rid, confirm=False)
+        self.assertIn(" 5,340원 가게10번 · 추가 식비/외식/점심 · 생활비\n", out)
+        self.assertIn(" 5,341원 가게11번 · 제외\n", out)
+        self.assertIn(" 5,342원 가게12번 · 답 오류\n", out)
+        self.assertEqual(out.count(" · 보류\n"), 9, out)
+        self.assertNotIn("지난 ", out)
+
+    def test_transfer_suggestion_in_note_wins(self):
+        """이체 질문의 도구 제안(제외 · 카드대금)은 사유 메모에 있다 — 분류 칸 값을 '제안'으로 찍어 거꾸로 부추기지 않는다."""
+        out, rid = self.ok_scan(C123Tests.fill_world(self))
+        head, below = self.under(out, 6_017)
+        self.assertIn(" — 신한은행→생활비 · 제안 제외", head)
+        self.assertEqual((head.count("제안 "), below.startswith("지난")), (1, False), out)
+        out, rid = self.ok_scan(C123Tests.card_transfer_world(self))
+        head, below = self.under(out, 23_013)
+        self.assertIn(" — 제안 카드대금(현대카드) — ", head)
+        self.assertEqual((head.count("제안 "), below.startswith("지난")), (1, False), out)
+        self.assertIn(" · 제안 이체/커플통장/", self.under(out, 30_013)[0])      # 창 밖은 칸 값이 곧 제안
+
+    def test_old_folders_folded_but_failures_shown(self):
+        """2-2: 앞 폴더의 읽은 파일은 개수 한 줄로 접고, 실패 파일은 앞 폴더 것도 한 줄씩 나온다(scan · apply)."""
+        w = self.world(rows=BASE_ROWS)
+        w.put("old_ok.csv", hyundai([_hy("10-05", "가상마트 2호점", 7_013, 60)]), folder="20261020")
+        w.put("old_bad.csv", b"\xea\xb0\x80,\xeb\x82\x98\r\n1,2\r\n", folder="20261020_2")
+        w.put("new_ok.csv", hyundai([_hy("10-05", "가상마트 2호점", 7_013, 60)]), folder="20261027")
+        out, rid = self.ok_scan(w)
+        rc, out2 = w.apply(rid, confirm=False)
+        for text in (out, out2):
+            self.assertIn("  이번 폴더 20261027: 1개 읽음 (현대 1행)\n", text)
+            self.assertIn("  앞 폴더 파일 2개 · 읽음 1 · 실패 1 — 자세히는 보고.md\n", text)
+            self.assertIn("  [FAIL] 20261020_2/old_bad.csv · 미식별 · 실패 — 어느 출처 서명", text)
+            self.assertNotIn("old_ok.csv", text)
+        self.assertEqual(rc, 1, out2)
+        with open(os.path.join(w.run_dir(rid), "보고.md"), encoding="utf-8") as f:
+            self.assertIn("20261020/old_ok.csv", f.read())
+
+    def test_past_text_only_on_screen(self):
+        """2-6: 지난 줄의 글·분류 이름이 보고.md · log.md · stamp.json에 0(apply까지)."""
+        w, _ = self.two_rounds()
+        rc, out, rid = w.scan()
+        self.assertIn("저녁 모임", out)
+        w.answer(rid, lambda d: d["금액"] == 4_201, 처리="추가", **A_VALS)
+        w.answer(rid, lambda d: d["종류"] == "gone_row", 처리="지운 것 맞음")
+        rc, out = w.apply(rid, *ACK)
+        self.assertEqual(rc, 0, out)
+        for path in (os.path.join(w.run_dir(rid), "보고.md"), os.path.join(w.run_dir(rid), "stamp.json"),
+                     os.path.join(w.home, "runs", "log.md")):
+            with open(path, encoding="utf-8") as f:
+                text = f.read()
+            for word in ("지난 4건", "지난 기록", "비슷한", "저녁 모임", "식비/", "가게가", "가게나"):
+                self.assertNotIn(word, text, path)
+
+
 if __name__ == "__main__":
     unittest.main()
