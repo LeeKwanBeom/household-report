@@ -11,7 +11,7 @@ CSV는 tests/fixtures/sample.csv(합성)에서 만든 변형만 쓴다. 실제 �
 
 지키는 것(탐색 기준선 4절 완료 기준 · 6절 K1·K2·K3 · 시험 후보 1·3·5):
 옛 bundle · 빌드 뒤 로컬 커밋 · origin 바뀜 · 원본 CSV 바뀜 · 다른 회차 폴더 · 틀린 승인 코드 ·
-push 범위 밖 파일 · 기준판 = git show · 옛 CSV · dry-run 쓰기 0 · 이체 멈춤 범위 · 리허설 막음.
+push 범위 밖 파일 · 기준판 = git show · 옛 CSV · dry-run 쓰기 0 · 이체 멈춤 범위 · 리허설 막음 · 지난 배포와 같은 경고 접기.
 """
 import hashlib
 import io
@@ -789,6 +789,154 @@ class ReviewSettlement(PcRunBase):
         self.assertNotIn("승인 코드:", out)
 
 
+FOLD_ROWS = ['2026-04-03,지출,문화생활비,어플/멤버쉽,시험구독가,"1,019",생활비,고정,',
+             '2026-05-03,지출,문화생활비,어플/멤버쉽,시험구독나,"1,029",생활비,고정,',
+             '2026-09-20,지출,식비,외식,시험 품목,0,생활비,,',
+             '2026-09-21,지출,식비,외식,시험 품목,"1,039",생활비,,시험태그']   # 경고 둘 + 종료 추정 둘(합성)
+WARN_ZERO = "금액이 0원·빈칸인 행 1건"
+WARN_MEMO = "비고에 카드명이 아닌 값 ['시험태그'] 행 1건"
+ENDED_A, ENDED_B = "어플·멤버쉽 / 시험구독가: 마지막 2026-04", "어플·멤버쉽 / 시험구독나: 마지막 2026-05"
+
+
+class ReviewFold(PcRunBase):
+    """review가 지난 배포와 같은 경고·종료 추정을 접는다. 멈춤·승인 코드·종료 코드·경고 수는 그대로다(2027-01 개선 3-1 ~ 3-3)."""
+
+    def build_at(self, day, add=FOLD_ROWS, drop=()):
+        """회차 이름의 날짜를 정해 build(접기는 회차 이름의 달로 가른다)."""
+        self.write_csv(csv_variant(add=add, drop=drop))
+        at = pc_run.datetime(*day, 12, 0, tzinfo=pc_run.KST)
+        with mock.patch.object(pc_run, "now_kst", lambda: at):
+            rc, out, rid = self.build()
+        self.assertEqual(rc, 0, out)
+        self.assertTrue(rid.startswith("%04d%02d%02d-12" % day), rid)
+        return rid
+
+    def logs(self, rid):
+        return [read_bytes(os.path.join(self.home, "work", rid, n)).decode("utf-8")
+                for n in ("pipeline.log", "detect.log")]
+
+    def warn_total(self, rid):
+        return len(pc_run.log_block(self.logs(rid)[0], "[경고]", "        - "))
+
+    def put_run(self, name, plog, dlog, deploy):
+        """앞 회차 폴더를 합성으로 둔다. 값이 None이면 그 파일이 없다."""
+        run = os.path.join(self.home, "work", name)
+        os.makedirs(run, exist_ok=True)
+        for fn, text in (("pipeline.log", plog), ("detect.log", dlog), ("deploy.json", deploy)):
+            path = os.path.join(run, fn)
+            if text is not None:
+                self.write_csv(text, path)
+            elif os.path.exists(path):
+                os.remove(path)
+
+    def review(self, rid, *more):
+        rc, out = self.pc("review", "--run", rid, *more)
+        return rc, out, out.split("── (b)")[1].split("── (d)")[0], out.split("──── 승인 질문")[-1]
+
+    def assert_all_open(self, rid, why):
+        rc, out, bc, ask = self.review(rid)
+        self.assertEqual(rc, 0, out)
+        for text in (f"모두 펼침: {why}", WARN_ZERO, WARN_MEMO, ENDED_A, ENDED_B):
+            self.assertIn(text, bc)
+        self.assertNotIn("접음", bc)
+        n = self.warn_total(rid)
+        self.assertIn(f"[경고] {n}건은 위에서 말씀드린 그대로입니다", ask)
+        self.assertIn("종료 추정 [확인 필요] 2건 — 끝난 항목이면", ask)
+
+    def test_same_is_counted_new_and_changed_are_opened(self):
+        """글자까지 같으면 개수만 · 새것과 수가 바뀐 것은 전문 · 종료 추정은 앞 배포에 없던 이름만(3-1). 승인 코드는 그대로(3-3)."""
+        rid = self.build_at((2026, 10, 15))
+        plog, dlog = self.logs(rid)
+        n = self.warn_total(rid)
+        self.assert_all_open(rid, "비교할 앞 배포가 없음")
+        self.put_run("20261002-090000", plog, dlog, '{"status": "pushed"}')
+        rc, out, bc, ask = self.review(rid)
+        self.assertEqual(rc, 0, out)
+        self.assertIn(f"승인 코드: {self.code_of(rid)}\n", out)
+        self.assertIn(f"[경고] {n}건 — ", bc)
+        self.assertIn(f"지난 배포 20261002-090000와 같음 {n}건", bc)
+        self.assertIn("종료 추정 [확인 필요] 2건", bc)
+        self.assertIn("지난 배포 20261002-090000와 같음 2건", bc)
+        for text in (WARN_ZERO, WARN_MEMO, "잔고가 음수", ENDED_A, ENDED_B):
+            self.assertNotIn(text, out)
+        self.assertIn(f"[경고] {n}건 — 새로 생기거나 바뀐 0건은 위에서 말씀드린 그대로이고, "
+                      f"{n}건은 지난 배포와 같아 접었습니다", ask)
+        self.assertNotIn("종료 추정", ask)
+        self.assertIn(f'"배포 {self.code_of(rid)}"라고 답해 주세요', ask)
+
+        # 가장 최근에 배포한 회차(판이 같았던 배포도)와만 견준다: 수 하나 다름 · 경고 하나 없음 · 종료 추정 하나 없음(공백 개월은 다름)
+        old = plog.replace(WARN_ZERO, "금액이 0원·빈칸인 행 3건")
+        old = "".join(ln for ln in old.splitlines(True) if WARN_MEMO not in ln)
+        old_ended = "".join(ln for ln in dlog.replace("4개월 공백", "3개월 공백").splitlines(True) if ENDED_B not in ln)
+        self.put_run("20261009-090000", old, old_ended, '{"status": "same"}')
+        for name, status in (("20261010-090000", "rejected"), ("20261011-090000", "unknown"), ("20261012-090000", None)):
+            self.put_run(name, plog, dlog, status and json.dumps({"status": status}))   # 배포되지 않은 회차
+        rc, out, bc, ask = self.review(rid)
+        self.assertEqual(rc, 0, out)
+        self.assertIn(f"  - [수가 바뀜] {WARN_ZERO}\n", bc)
+        self.assertIn(f"  - [새로 생김] {WARN_MEMO}", bc)
+        self.assertIn(f"지난 배포 20261009-090000와 같음 {n - 2}건", bc)
+        self.assertRegex(bc, r"  - \[새로 생김\] [^\n]*" + ENDED_B)
+        self.assertNotIn(ENDED_A, bc)
+        self.assertIn("지난 배포 20261009-090000와 같음 1건", bc)
+        self.assertIn(f"새로 생기거나 바뀐 2건은 위에서 말씀드린 그대로이고, {n - 2}건은", ask)
+        self.assertIn("종료 추정 [확인 필요] 새로 생긴 1건(지난 배포와 같은 1건은 접음) — 끝난 항목이면", ask)
+
+    def test_all_open_on_month_change_or_unreadable_previous(self):
+        """회차 이름의 달이 다르거나(해가 바뀌어도) 앞 배포의 기록을 못 읽으면 모두 펼친다(3-2)."""
+        rid = self.build_at((2027, 1, 2))
+        plog, dlog = self.logs(rid)
+        ok = '{"status": "pushed"}'
+        self.put_run("20260115-090000", plog, dlog, ok)
+        self.assert_all_open(rid, "이 달 첫 배포(지난 배포 20260115-090000)")
+        self.put_run("20261231-090000", plog, dlog, ok)
+        self.assert_all_open(rid, "이 달 첫 배포(지난 배포 20261231-090000)")
+        self.put_run("20270101-080000", plog, dlog, ok)
+        self.assertIn("접음", self.review(rid)[2])            # 같은 달이면 접는다 — 아래가 못 읽어서임을 가른다
+        name = "20270101-090000"
+        for args in ((None, dlog, ok), (plog, None, ok), (plog[:40], dlog, ok), (plog, "[중단] 시험", ok)):
+            self.put_run(name, *args)
+            self.assert_all_open(rid, f"지난 배포 {name}의 로그를 읽지 못함")
+        for broken in ("{", "[]"):
+            self.put_run(name, plog, dlog, broken)
+            self.assert_all_open(rid, f"앞 회차 {name}의 deploy.json을 읽지 못함")
+        self.put_run(name, plog, dlog, ok)
+        stamp = dict(self.stamp(rid), detect_rc=1)            # 이번 종료 추정이 실패한 회차
+        pc_run.write_json_atomic(os.path.join(self.home, "work", rid, "stamp.json"), stamp)
+        rc, out, bc, _ = self.review(rid)
+        self.assertEqual(rc, 0, out)
+        self.assertIn("모두 펼침: 종료 추정을 못 함", bc)
+        self.assertIn(WARN_ZERO, bc)
+
+    def test_real_deploy_then_next_run_keeps_stop_code_and_log_count(self):
+        """실제로 배포한 회차 다음 회차 — 접혀도 이체 멈춤(exit 2)·deploy 막힘·log.md 경고 수는 전체 그대로(3-3)."""
+        first = self.build_at((2026, 10, 5))
+        rc, out = self.pc("deploy", "--run", first, "--confirm", self.code_of(first))
+        self.assertEqual(rc, 0, out)
+        rows = FOLD_ROWS + [EXTRA_ROW]
+        rid = self.build_at((2026, 10, 9), add=rows, drop=["2026-09-01,이체,이체,커플통장"])
+        rc, out, bc, _ = self.review(rid)
+        self.assertEqual(rc, 2, out)
+        self.assertIn("[멈춤] 2026-09 생활비→커플통장 이체 행 없음", out)
+        self.assertIn("  - [새로 생김] 매달 이체 확인: 2026-09 생활비→커플통장 이체 행 없음", bc)
+        self.assertIn(f"지난 배포 {first}와 같음", bc)
+        self.assertNotIn(WARN_ZERO, bc)
+        self.assertNotIn("승인 코드:", out)
+        rc, out = self.pc("deploy", "--run", rid)
+        self.assertEqual(rc, 1, out)
+        self.assertIn("멈춤 질문이 남은 회차", out)
+        rc, out, _, ask = self.review(rid, "--ack-transfer")
+        self.assertEqual(rc, 0, out)
+        self.assertIn("이체 확인: 2026-09 생활비→커플통장 이체 행 없음 → 그대로 진행(사용자 답)", ask)
+        rc, out = self.pc("deploy", "--run", rid, "--ack-transfer", "--confirm", self.code_of(rid))
+        self.assertEqual(rc, 0, out)
+        rc, out = self.pc("record", "--run", rid)
+        self.assertEqual(rc, 0, out)
+        n = self.warn_total(rid)
+        with open(os.path.join(self.home, "runs", "log.md"), encoding="utf-8") as f:
+            self.assertTrue(f.read().rstrip().endswith(f"| {n} |"))
+
+
 class OldCsv(PcRunBase):
     base_name = "newer"   # 공개판이 CSV보다 하루 뒤까지
 
@@ -933,6 +1081,15 @@ class Units(unittest.TestCase):
         self.assertEqual(pc_run.settlement_lines({"couple_settlement": {}}), (None, []))
         b = {"couple_settlement": {"rule": {"account": "커플통장"}, "talk": ["가", "나"]}}
         self.assertEqual(pc_run.settlement_lines(b), ("커플통장", ["가", "나"]))
+
+    def test_split_warnings_counts_lines_and_numbers(self):
+        """같은 문구는 줄 수만큼만 같다 · 부호가 바뀌거나 지난달에 이어 새 달 줄이 더 생기면 새것(3-1)."""
+        same, opened = pc_run.split_warnings(["가 1건", "가 1건"], ["가 1건"])
+        self.assertEqual((same, opened), (["가 1건"], [("새로 생김", "가 1건")]))
+        same, opened = pc_run.split_warnings(["나 (1,019원)", "나 (-20원)"], ["나 (30원)"])
+        self.assertEqual((same, opened), ([], [("수가 바뀜", "나 (1,019원)"), ("새로 생김", "나 (-20원)")]))
+        same, opened = pc_run.split_warnings(["2026-11 행 없음", "2026-12 행 없음"], ["2026-11 행 없음"])
+        self.assertEqual((same, opened), (["2026-11 행 없음"], [("새로 생김", "2026-12 행 없음")]))
 
     def test_run_key_order(self):
         names = ["20261012-161500-10", "20261012-161500", "20261012-161500-2", "20261011-235959"]

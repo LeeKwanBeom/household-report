@@ -7,7 +7,8 @@
     $PY scripts/pc_run.py check                               S0 사전 점검 (쓰기 0)
     $PY scripts/pc_run.py sync                                운영 clone 빨리 감기(뒤에만 있을 때) + exclude 줄
     $PY scripts/pc_run.py build  --csv <CSV 경로>             ② 새 회차 폴더에 재계산. stamp.json은 여기서만 쓴다
-    $PY scripts/pc_run.py review --run <회차> [--ack-transfer] ③ 확인. 멈춤 질문이 없을 때만 승인 코드를 찍는다
+    $PY scripts/pc_run.py review --run <회차> [--ack-transfer] ③ 확인. 멈춤 질문이 없을 때만 승인 코드를 찍는다.
+                                                              지난 배포와 같은 경고·종료 추정은 접는다(달 첫 배포는 모두 펼침)
     $PY scripts/pc_run.py deploy --run <회차> [--ack-transfer] [--confirm <승인 코드>]
                                                               ④ 배포 전 읽기(기본 dry-run, 쓰기 0) / ⑤ 배포
     $PY scripts/pc_run.py live   --run <회차>                 ⑥ 다시 읽어 확인 (exit 0 일치 · 1 실패 · 3 CDN 미확인)
@@ -42,6 +43,7 @@ import subprocess
 import sys
 import time
 import urllib.request
+from collections import Counter
 from contextlib import redirect_stdout
 from datetime import date, datetime, timedelta, timezone
 
@@ -77,6 +79,7 @@ ACTIONS_DEADLINE = 180   # push 뒤 Pages 빌드 성공을 기다리는 상한(�
 PUBLIC_DEADLINE = 720    # push 뒤 공개판 md5 일치를 기다리는 상한(초) = 빌드 + CDN max-age 600
 POLL_SECONDS = 20
 RUN_NAME = re.compile(r"^(\d{8}-\d{6})(?:-(\d+))?$")
+DEPLOYED = ("pushed", "same")   # deploy.json status — 배포가 끝난 회차(접기의 비교 기준)
 LATEST = "latest"        # --run latest = 가장 최근 회차(latest_run — deploy의 '가장 최근 회차만'과 같은 판정)
 KST = timezone(timedelta(hours=9))
 
@@ -757,6 +760,79 @@ def log_block(text, header, prefix):
     return items
 
 
+def warnings_in(plog):
+    return log_block(plog, "[경고]", "        - ")
+
+
+def ended_in(dlog):
+    return log_block(dlog, "[확인 필요]", "  - ")
+
+
+def prev_deployed(ctx, run):
+    """이 회차보다 앞이고 배포가 끝난(DEPLOYED) 가장 최근 회차의 경고·종료 추정 — review가 접을지 견주는 기준.
+    → ({"run", "warns", "ended"}, "") 또는 (None, 견주지 못하는 까닭). 못 읽으면 더 앞 회차로 넘어가지 않는다."""
+    key = run_key(os.path.basename(run))
+    for name in reversed([n for n in run_dirs(ctx) if run_key(n) < key]):
+        folder = os.path.join(ctx.work_root, name)
+        dj = os.path.join(folder, "deploy.json")
+        if not os.path.exists(dj):
+            continue
+        try:
+            status = read_json(dj).get("status")
+        except (OSError, ValueError, AttributeError):
+            return None, f"앞 회차 {name}의 deploy.json을 읽지 못함"
+        if status not in DEPLOYED:
+            continue
+        plog = read_text(os.path.join(folder, "pipeline.log"))
+        dlog = read_text(os.path.join(folder, "detect.log"))
+        # 로그가 없거나 중간에 끊긴 것을 '경고 0건'으로 읽지 않는다(pipeline·detect_ended가 늘 찍는 줄로 본다)
+        if not ("[경고]" in plog or "경고 없음" in plog) or "기준: 완성된" not in dlog:
+            return None, f"지난 배포 {name}의 로그를 읽지 못함"
+        return {"run": name, "warns": warnings_in(plog), "ended": ended_in(dlog)}, ""
+    return None, "비교할 앞 배포가 없음"
+
+
+def fold_base(ctx, run, stamp):
+    """review (b)·(c)를 접을 기준 → (prev_deployed 값, "") 또는 (None, 모두 펼치는 까닭)."""
+    prev, why = prev_deployed(ctx, run)
+    if prev is None:
+        return None, why
+    if prev["run"][:6] != os.path.basename(run)[:6]:   # 회차 이름(실행한 날)의 연·월 — CSV 자료의 달이 아니다
+        return None, f"이 달 첫 배포(지난 배포 {prev['run']})"
+    if stamp.get("detect_rc"):
+        return None, "종료 추정을 못 함"
+    return prev, ""
+
+
+def split_warnings(now, prev):
+    """경고를 지난 배포와 견준다 → (글자까지 같은 것, [(꼬리표, 문구), …] 펼칠 것 — 나온 순서 그대로).
+    같은 문구가 여러 줄이면 지난 배포에 있던 줄 수만큼만 같은 것으로 본다."""
+    def shape(text):
+        return re.sub(r"\d[\d,]*", "N", text)
+    left, same, opened = Counter(prev), [], []
+    for w in now:
+        if left[w]:
+            left[w] -= 1
+            same.append(w)
+        else:
+            opened.append(w)
+    shapes = Counter(shape(w) for w in left.elements())
+    tagged = []
+    for w in opened:
+        k = shape(w)
+        tagged.append(("수가 바뀜" if shapes[k] else "새로 생김", w))
+        shapes[k] -= 1 if shapes[k] else 0
+    return same, tagged
+
+
+def split_ended(now, prev):
+    """종료 추정을 지난 배포와 견준다 → (이름이 같은 것, 새 항목). 공백 개월은 달마다 저절로 늘어 이름만 본다."""
+    def name(text):
+        return text.rsplit(": 마지막 ", 1)[0]
+    known = {name(e) for e in prev}
+    return [e for e in now if name(e) in known], [e for e in now if name(e) not in known]
+
+
 def read_text(path):
     try:
         with open(path, encoding="utf-8", errors="replace") as f:
@@ -1218,6 +1294,7 @@ class Eval:
         self.notes = []       # 승인 질문에 싣는 줄
         self.same_as_base = False
         self.warn_count = 0
+        self.warn_same = 0    # warn_count 가운데 지난 배포와 글자까지 같아 접은 수
 
 
 def evaluate(ctx, run, stamp, out, acks, verbose=True):
@@ -1280,23 +1357,41 @@ def evaluate(ctx, run, stamp, out, acks, verbose=True):
         for ln in talk:
             say(f"  {ln}")
 
-    # (b) [경고] 전부
-    warns = log_block(plog, "[경고]", "        - ")
-    ev.warn_count = len(warns)
-    say(f"── (b) pipeline [경고] {len(warns)}건 — 전부 대화로 전달(화면에서 빠지는 감춘 계좌 경고 포함) ──")
-    for w in warns:
-        say(f"  - {w}")
+    # (b)·(c)는 지난 배포와 같은 것을 개수만 찍는다. 찍는 글에만 닿고 FAIL·멈춤·승인 코드·경고 수에는 닿지 않는다.
+    prev, why = fold_base(ctx, run, stamp)
+    warns, ended = warnings_in(plog), ended_in(dlog)
+    if prev:
+        warn_same, warn_open = split_warnings(warns, prev["warns"])
+        ended_same, ended_new = split_ended(ended, prev["ended"])
+    else:
+        warn_same, warn_open, ended_same, ended_new = [], [("", w) for w in warns], [], ended
+
+    # (b) [경고]
+    ev.warn_count, ev.warn_same = len(warns), len(warn_same)
+    talk_all = "전부 대화로 전달(화면에서 빠지는 감춘 계좌 경고 포함)"
+    say(f"── (b) pipeline [경고] {len(warns)}건 — "
+        + (talk_all if not warn_same else
+           f"새로 생기거나 바뀐 {len(warn_open)}건은 {talk_all}" if warn_open else "새로 생기거나 바뀐 것 없음") + " ──")
+    if why and (warns or ended):
+        say(f"  (b)·(c) 모두 펼침: {why}")
+    for tag, w in warn_open:
+        say(f"  - {f'[{tag}] ' if tag else ''}{w}")
+    if warn_same:
+        say(f"  지난 배포 {prev['run']}와 같음 {len(warn_same)}건 — 접음(전문은 회차 폴더 pipeline.log)")
 
     # (c) 종료 추정
-    ended = log_block(dlog, "[확인 필요]", "  - ")
     say(f"── (c) 종료 추정 [확인 필요] {len(ended)}건 ──")
-    for e in ended:
-        say(f"  - {e}")
+    for e in ended_new:
+        say(f"  - {'[새로 생김] ' if prev else ''}{e}")
+    if ended_same:
+        say(f"  지난 배포 {prev['run']}와 같음 {len(ended_same)}건 — 접음(전문은 회차 폴더 detect.log)")
     if stamp.get("detect_rc"):
         out.warn(f"detect_ended rc={stamp.get('detect_rc')} — 종료 추정을 못 했다: "
                  + (dlog.strip().splitlines()[-1] if dlog.strip() else ""))
-    if ended:
-        ev.notes.append(f"종료 추정 [확인 필요] {len(ended)}건 — 끝난 항목이면 말씀해 주세요(코드 회차로 따로 한다)")
+    if ended_new:
+        count = (f"새로 생긴 {len(ended_new)}건(지난 배포와 같은 {len(ended_same)}건은 접음)" if ended_same
+                 else f"{len(ended)}건")
+        ev.notes.append(f"종료 추정 [확인 필요] {count} — 끝난 항목이면 말씀해 주세요(코드 회차로 따로 한다)")
 
     # (d) 옛 CSV
     say("── (d) CSV 날짜 대 공개판(기준판) ──")
@@ -1396,7 +1491,11 @@ def approval_block(ctx, stamp, ev):
     if ctx.rehearsal and stamp.get("code_files"):
         lines.append(f"[리허설] 개발 브랜치 커밋의 파일 {len(stamp['code_files'])}개는 배포 대상이 아니다"
                      f"(검증 뒤 병합으로 올린다)")
-    lines.append(f"[경고] {ev.warn_count}건은 위에서 말씀드린 그대로입니다")
+    if ev.warn_same:
+        lines.append(f"[경고] {ev.warn_count}건 — 새로 생기거나 바뀐 {ev.warn_count - ev.warn_same}건은 위에서 "
+                     f"말씀드린 그대로이고, {ev.warn_same}건은 지난 배포와 같아 접었습니다")
+    else:
+        lines.append(f"[경고] {ev.warn_count}건은 위에서 말씀드린 그대로입니다")
     lines += ev.notes
     if ev.same_as_base:
         lines.append("공개판과 바이트까지 같은 판입니다 — 배포해도 바뀌는 것이 없습니다")
@@ -1713,7 +1812,7 @@ def cmd_record(ctx, args):
         result = "Pages 성공·CDN 반영 미확인"
     else:
         result = "실패(반영 확인 안 됨)"
-    warns = len(log_block(read_text(os.path.join(run, "pipeline.log")), "[경고]", "        - "))
+    warns = len(warnings_in(read_text(os.path.join(run, "pipeline.log"))))
     period = stamp.get("csv_period") or ["?", "?"]
     line = (f"| {now_kst():%Y-%m-%d %H:%M} | {stamp['run']} | {stamp['csv_copy']} | {stamp['csv_src_md5'][:8]} | "
             f"{stamp.get('csv_rows')} | {period[0]}~{period[1]} | {stamp['head'][:7]} | {stamp['report_md5'][:8]} | "

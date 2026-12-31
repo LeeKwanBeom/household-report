@@ -59,7 +59,7 @@ deploy가 `[FAIL]`이면 &&라 live·record는 돌지 않고, live 결과(0·3·
 | S0 | `$RUN check` | clone = 운영 clone · main · autocrlf=false · exclude 줄 · 깨끗 · fetch 뒤 HEAD = origin/main(뒤에만 → sync / 앞섬 → 코드 회차 [주의] 또는 남은 배포 커밋 FAIL / 갈라짐 FAIL) · push --dry-run 인증(창 없이) · 파이썬·pandas·numpy 판 · node · uploads CSV 목록 · 공개판 md5 대 origin/main index.html([주의]만 — CDN 지연) · 지난 회차가 배포됐는지 · 로컬 파일 md5 · 루트 git | `.git`(fetch)만 |
 | ① | (세션) | uploads의 CSV — 여럿이면 묻는다 | 0 |
 | ② | `$RUN build --csv <경로>` | main·깨끗한 트리·origin/main보다 뒤가 아닐 때만 새 회차 폴더 → CSV 사본 → `base.html = git show HEAD:index.html` → pipeline(rc ≠ 0이면 멈춤, stamp 없음) → build(`HOUSEHOLD_OUT`=회차 폴더, LF) → detect_ended → stamp.json(로컬 HEAD · origin/main · 코드 파일 · 원본 CSV md5 · report md5 · 판) | 회차 폴더만 |
-| ③ | `$RUN review --run latest` | (a) 최신 달 "이체 행 없음" → [멈춤] 질문(지난 달·"합계 ≠"는 정보) · 커플통장 정산 줄(bundle 문구 그대로 — 대화로 · 옛 회차 bundle이면 없음) (b) [경고] 전부 (c) 종료 추정 [확인 필요] (d) CSV 최신 날짜 < 공개판 → [멈춤](옛 CSV) (e) `validate_html(prev = base.html)` — 기준판이 비었거나 "건너뜀"이면 FAIL, 잔고 급변은 승인 질문에 싣는다 (f) 기준판 대비 합계·잔고 변동. 멈춤이 없을 때만 **승인 코드(report md5 앞 8자)**와 승인 질문 | 0 |
+| ③ | `$RUN review --run latest` | (a) 최신 달 "이체 행 없음" → [멈춤] 질문(지난 달·"합계 ≠"는 정보) · 커플통장 정산 줄(bundle 문구 그대로 — 대화로 · 옛 회차 bundle이면 없음) (b) [경고] (c) 종료 추정 [확인 필요] — 둘 다 지난 배포(`deploy.json`이 pushed·same인 가장 최근 앞 회차)와 견줘 새로 생긴 것·수가 바뀐 경고만 펼치고 같은 것은 개수만(종료 추정은 항목 이름으로 견줌). 그 달 첫 배포(회차 이름의 달)·비교할 회차 없음·로그 못 읽음이면 모두 펼침 (d) CSV 최신 날짜 < 공개판 → [멈춤](옛 CSV) (e) `validate_html(prev = base.html)` — 기준판이 비었거나 "건너뜀"이면 FAIL, 잔고 급변은 승인 질문에 싣는다 (f) 기준판 대비 합계·잔고 변동. 멈춤이 없을 때만 **승인 코드(report md5 앞 8자)**와 승인 질문 | 0 |
 | ④ | `$RUN deploy --run latest` | fetch → 로컬 HEAD = stamp · origin/main = stamp · origin/main..HEAD 파일 ⊆ 승인된 코드 파일 · 회차 파일·원본 CSV md5 = stamp · 깨끗 · ③ 멈춤 없음 · 가장 최근 회차. 기본은 dry-run("커밋될 파일" 줄까지) | 0 |
 | ⑤ | `… deploy --run latest --confirm <코드>` | 같은 프로세스에서 ④를 다시 돈 뒤, 코드 = 그 폴더 report md5일 때만 report → index.html → `git add index.html` → 스테이징 = index.html 하나 → 커밋(noreply 작성자, "리포트 갱신 (날짜, CSV ~MM-DD)") → push 직전 범위 검사 → `git push origin HEAD:refs/heads/main` **1회**(force·재시도 없음) | 원격 1 push |
 | ⑥ | `$RUN live --run latest` | `ls-remote` = 배포 커밋 → 그 sha의 `pages build and deployment` 성공(인증 없이, 상한 3분) → 공개판 md5 = report(상한 push 뒤 12분). exit 0 / 3(Pages 성공·CDN 미확인) / 1 | 회차 폴더 live.json |
@@ -112,6 +112,9 @@ git ls-remote origin refs/heads/main          # = 로컬 HEAD
 ## 10. 시험
 
 `$PY -m unittest discover tests` — `tests/test_pc_run.py`는 git 임시 bare 저장소로 원격을 흉내 내서 네트워크·토큰 없이 돈다(리눅스에서도). 공개판·Actions 읽기와 시계는 가짜로 바꿔 끼운다.
+
+개선 회차에서만: `$PY scripts/round_metrics.py --since YYYY-MM-DD` — 그날부터 배포한 운영 회차의 시간·도구·반복 수를 Claude Code 전사록에서 센다
+(읽기만 · 금액·가맹점·명령 원문을 찍지 않는다 · 모르는 꼴은 '못 셈'). 운영 회차는 부르지 않는다.
 
 ## 11. 웹과 다른 점 (내역 정리는 PC에만 있다)
 
